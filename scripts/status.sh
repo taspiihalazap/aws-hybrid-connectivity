@@ -1,6 +1,6 @@
 #!/bin/bash
 # Prints evidence of the running environment. Usage: status.sh [routes|vpn|services]
-source "$(dirname "$0")/env.sh"; export AWS_DEFAULT_REGION=$CLOUD
+source "$(dirname "$0")/env.sh"; export AWS_REGION=$CLOUD
 case ${1:-vpn} in
 routes) for t in NonProd Prod OnPrem Hub; do echo "== TGW route table: $t"
   aws ec2 search-transit-gateway-routes --transit-gateway-route-table-id $(out $CLOUD hybrid-network Rt$t) --filters Name=state,Values=active,blackhole \
