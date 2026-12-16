@@ -6,9 +6,9 @@ gone() { aws cloudformation wait stack-delete-complete --region $1 --stack-name 
 B=$(out $CLOUD hybrid-governance Bucket)
 aws cloudtrail stop-logging --region $CLOUD --name hybrid-trail
 aws configservice stop-configuration-recorder --region $CLOUD --configuration-recorder-name hybrid-recorder
-del $CLOUD hybrid-firewall; del $CLOUD hybrid-dns
+del $CLOUD hybrid-inspection; del $CLOUD hybrid-dns
 sleep 60; [ -n "$B" ] && aws s3 rm s3://$B --recursive --quiet; del $CLOUD hybrid-governance
-gone $CLOUD hybrid-firewall; gone $CLOUD hybrid-dns; gone $CLOUD hybrid-governance
+gone $CLOUD hybrid-inspection; gone $CLOUD hybrid-dns; gone $CLOUD hybrid-governance
 VPN=$(out $CLOUD hybrid-network VpnId)
 ATT=$(aws ec2 describe-transit-gateway-attachments --region $CLOUD --filters Name=resource-id,Values=$VPN \
   --query 'TransitGatewayAttachments[0].TransitGatewayAttachmentId' --output text)

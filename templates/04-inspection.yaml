@@ -1,0 +1,83 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Centralised inspection - all on-prem <-> spoke traffic is sent through an nftables firewall appliance
+Parameters:
+  UbuntuAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+Resources:
+  Sg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Transit traffic - filtering is done by nftables on the appliance
+      VpcId: !ImportValue hybrid-HubVpc
+      SecurityGroupIngress:
+        - {IpProtocol: '-1', CidrIp: 10.0.0.0/8}
+        - {IpProtocol: '-1', CidrIp: 192.168.0.0/16}
+  Appliance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: t3.micro
+      SubnetId: !ImportValue hybrid-HubFwSubnet
+      SourceDestCheck: false
+      SecurityGroupIds: [!Ref Sg]
+      MetadataOptions: {HttpTokens: required}
+      Tags: [{Key: Name, Value: hybrid-firewall-appliance}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          sysctl -w net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 kernel.printk="7 4 1 7"
+          nft -f - <<'N'
+          table inet inspection {
+            chain forward {
+              type filter hook forward priority 0; policy drop;
+              ct state established,related accept
+              ip saddr 192.168.0.0/16 ip daddr 10.0.0.0/8 tcp dport 8080 log prefix "INSPECTION-DROP " drop
+              ip saddr { 10.0.0.0/8, 192.168.0.0/16 } ip daddr { 10.0.0.0/8, 192.168.0.0/16 } accept
+            }
+          }
+          N
+  ToAppliance:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !ImportValue hybrid-HubTgwRt
+      DestinationCidrBlock: 0.0.0.0/0
+      InstanceId: !Ref Appliance
+  # Static routes win over the propagated (BGP/VPC) routes for the same prefix
+  NonProdToOnPrem:
+    Type: AWS::EC2::TransitGatewayRoute
+    DependsOn: ToAppliance
+    Properties:
+      TransitGatewayRouteTableId: !ImportValue hybrid-RtNonProd
+      DestinationCidrBlock: 192.168.0.0/16
+      TransitGatewayAttachmentId: !ImportValue hybrid-HubAttach
+  ProdToOnPrem:
+    Type: AWS::EC2::TransitGatewayRoute
+    DependsOn: ToAppliance
+    Properties:
+      TransitGatewayRouteTableId: !ImportValue hybrid-RtProd
+      DestinationCidrBlock: 192.168.0.0/16
+      TransitGatewayAttachmentId: !ImportValue hybrid-HubAttach
+  OnPremToDev:
+    Type: AWS::EC2::TransitGatewayRoute
+    DependsOn: ToAppliance
+    Properties:
+      TransitGatewayRouteTableId: !ImportValue hybrid-RtOnPrem
+      DestinationCidrBlock: 10.10.0.0/16
+      TransitGatewayAttachmentId: !ImportValue hybrid-HubAttach
+  OnPremToStaging:
+    Type: AWS::EC2::TransitGatewayRoute
+    DependsOn: ToAppliance
+    Properties:
+      TransitGatewayRouteTableId: !ImportValue hybrid-RtOnPrem
+      DestinationCidrBlock: 10.20.0.0/16
+      TransitGatewayAttachmentId: !ImportValue hybrid-HubAttach
+  OnPremToProd:
+    Type: AWS::EC2::TransitGatewayRoute
+    DependsOn: ToAppliance
+    Properties:
+      TransitGatewayRouteTableId: !ImportValue hybrid-RtOnPrem
+      DestinationCidrBlock: 10.30.0.0/16
+      TransitGatewayAttachmentId: !ImportValue hybrid-HubAttach
+Outputs:
+  ApplianceId: {Value: !Ref Appliance}

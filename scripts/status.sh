@@ -10,8 +10,7 @@ vpn) echo "== VPN tunnels"
   echo "== BGP on the on-prem router"; onprem "vtysh -c 'show ip bgp summary' | tail -5 | cut -c1-28,54-95; ip route show proto bgp" ;;
 services) echo "== Resolver"; aws route53resolver list-resolver-endpoints --query 'ResolverEndpoints[].[Name,Direction,Status]' --output text
   aws route53resolver list-resolver-rules --query "ResolverRules[?Name=='hybrid-corp-internal'].[Name,DomainName,RuleType,Status]" --output text
-  echo "== Network Firewall"; aws network-firewall describe-firewall --firewall-name hybrid-firewall --query 'FirewallStatus.[Status,ConfigurationSyncStateSummary]' --output text
-  echo "== Firewall alerts"; aws logs filter-log-events --log-group-name /hybrid/firewall/alerts --query 'events[-3:].message' --output json | jq -r '.[]|fromjson.event|"\(.src_ip) -> \(.dest_ip):\(.dest_port)  \(.alert.action)  \(.alert.signature)"'
+  echo "== Firewall appliance: dropped packets"; aws ec2 get-console-output --latest --instance-id $(out $CLOUD hybrid-inspection ApplianceId) --query Output --output text | grep -a INSPECTION-DROP | grep -aoE 'SRC=[^ ]+ DST=[^ ]+|DPT=[0-9]+' | paste - - | sort | uniq -c
   echo "== CloudTrail logging"; aws cloudtrail get-trail-status --name hybrid-trail --query IsLogging
   echo "== AWS Config"; aws configservice describe-compliance-by-config-rule --query 'ComplianceByConfigRules[].[ConfigRuleName,Compliance.ComplianceType]' --output text
   echo "== RAM share"; aws ram get-resource-shares --resource-owner SELF --query "resourceShares[?name=='hybrid-tgw-share'].[name,status]" --output text ;;

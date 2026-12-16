@@ -1,8 +1,8 @@
 #!/bin/bash
-# Usage: deploy.sh [network|firewall]   (default: network = everything except the firewall)
+# Usage: deploy.sh [network|inspection]   (default: network = everything except the inspection appliance)
 set -e; source "$(dirname "$0")/env.sh"
 RAW=${RAW:-https://raw.githubusercontent.com/taspiihalazap/aws-hybrid-connectivity/main}
-if [ "${1:-network}" = firewall ]; then stack $CLOUD hybrid-firewall 04-firewall.yaml; exit; fi
+if [ "${1:-network}" = inspection ]; then stack $CLOUD hybrid-inspection 04-inspection.yaml; exit; fi
 
 stack $ONPREM hybrid-onprem 01-onprem.yaml
 stack $CLOUD hybrid-network 02-cloud-network.yaml OnPremPublicIp=$(out $ONPREM hybrid-onprem PublicIp)
