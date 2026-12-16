@@ -1,0 +1,84 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Simulated on-premises data centre (VPC + Libreswan/FRR/dnsmasq router)
+Parameters:
+  UbuntuAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 192.168.0.0/16
+      Tags: [{Key: Name, Value: hybrid-onprem-vpc}]
+  Igw:
+    Type: AWS::EC2::InternetGateway
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 192.168.1.0/24
+      Tags: [{Key: Name, Value: hybrid-onprem-subnet}]
+  Rt:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  RtDefault:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: {RouteTableId: !Ref Rt, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}
+  RtAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {RouteTableId: !Ref Rt, SubnetId: !Ref Subnet}
+  RouterSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: On-prem router - IPsec from AWS, everything from cloud ranges
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: udp, FromPort: 500, ToPort: 500, CidrIp: 0.0.0.0/0, Description: IKE}
+        - {IpProtocol: udp, FromPort: 4500, ToPort: 4500, CidrIp: 0.0.0.0/0, Description: IPsec NAT-T}
+        - {IpProtocol: '-1', CidrIp: 10.0.0.0/8, Description: Cloud VPCs through the tunnel}
+  Eni:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref Subnet
+      PrivateIpAddress: 192.168.1.10
+      SourceDestCheck: false
+      GroupSet: [!Ref RouterSg]
+  Eip:
+    Type: AWS::EC2::EIP
+    DependsOn: IgwAttach
+    Properties: {Domain: vpc}
+  EipAssoc:
+    Type: AWS::EC2::EIPAssociation
+    Properties: {AllocationId: !GetAtt Eip.AllocationId, NetworkInterfaceId: !Ref Eni}
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore']
+      Policies:
+        - PolicyName: read-vpn-config
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement: [{Effect: Allow, Action: 'ec2:DescribeVpnConnections', Resource: '*'}]
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref Role]}
+  Router:
+    Type: AWS::EC2::Instance
+    DependsOn: [EipAssoc, RtDefault, RtAssoc]
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: t3.micro
+      IamInstanceProfile: !Ref Profile
+      MetadataOptions: {HttpTokens: required}
+      NetworkInterfaces: [{DeviceIndex: '0', NetworkInterfaceId: !Ref Eni}]
+      Tags: [{Key: Name, Value: hybrid-onprem-router}]
+Outputs:
+  RouterId: {Value: !Ref Router}
+  PublicIp: {Value: !Ref Eip}

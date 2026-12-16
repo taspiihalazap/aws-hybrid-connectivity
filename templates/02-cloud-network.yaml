@@ -1,0 +1,404 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Cloud side - Dev/Staging/Prod/Hub VPCs, segmented Transit Gateway, Site-to-Site VPN
+Parameters:
+  OnPremPublicIp: {Type: String}
+  Ami:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+Resources:
+  Tgw:
+    Type: AWS::EC2::TransitGateway
+    Properties:
+      AmazonSideAsn: 64512
+      DefaultRouteTableAssociation: disable
+      DefaultRouteTablePropagation: disable
+      VpnEcmpSupport: enable
+      Tags: [{Key: Name, Value: hybrid-tgw}]
+  RtNonProd:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      Tags: [{Key: Name, Value: hybrid-rt-nonprod}]
+  RtProd:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      Tags: [{Key: Name, Value: hybrid-rt-prod}]
+  RtOnPrem:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      Tags: [{Key: Name, Value: hybrid-rt-onprem}]
+  RtHub:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      Tags: [{Key: Name, Value: hybrid-rt-hub}]
+  # ---------- Dev ----------
+  DevVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.10.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: hybrid-dev-vpc}]
+  DevSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref DevVpc
+      CidrBlock: 10.10.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: hybrid-dev-private}]
+  DevRt:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref DevVpc}
+  DevSubnetRtAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {RouteTableId: !Ref DevRt, SubnetId: !Ref DevSubnet}
+  DevAttach:
+    Type: AWS::EC2::TransitGatewayVpcAttachment
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      VpcId: !Ref DevVpc
+      SubnetIds: [!Ref DevSubnet]
+      Tags: [{Key: Name, Value: hybrid-dev-attach}]
+  DevToCloud:
+    Type: AWS::EC2::Route
+    DependsOn: DevAttach
+    Properties: {RouteTableId: !Ref DevRt, DestinationCidrBlock: 10.0.0.0/8, TransitGatewayId: !Ref Tgw}
+  DevToOnPrem:
+    Type: AWS::EC2::Route
+    DependsOn: DevAttach
+    Properties: {RouteTableId: !Ref DevRt, DestinationCidrBlock: 192.168.0.0/16, TransitGatewayId: !Ref Tgw}
+  AssocDev:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties: {TransitGatewayAttachmentId: !Ref DevAttach, TransitGatewayRouteTableId: !Ref RtNonProd}
+  PropDevToNonProd:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties: {TransitGatewayAttachmentId: !Ref DevAttach, TransitGatewayRouteTableId: !Ref RtNonProd}
+  PropDevToOnPrem:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties: {TransitGatewayAttachmentId: !Ref DevAttach, TransitGatewayRouteTableId: !Ref RtOnPrem}
+  PropDevToHub:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties: {TransitGatewayAttachmentId: !Ref DevAttach, TransitGatewayRouteTableId: !Ref RtHub}
+  DevSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Test host - ping, SSH and web from private ranges only
+      VpcId: !Ref DevVpc
+      SecurityGroupIngress:
+        - {IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: 10.0.0.0/8}
+        - {IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: 10.0.0.0/8}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 10.0.0.0/8}
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: 10.0.0.0/8}
+        - {IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: 192.168.0.0/16}
+        - {IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: 192.168.0.0/16}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 192.168.0.0/16}
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: 192.168.0.0/16}
+  DevHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref Ami
+      InstanceType: t3.micro
+      SubnetId: !Ref DevSubnet
+      PrivateIpAddress: 10.10.1.10
+      SecurityGroupIds: [!Ref DevSg]
+      MetadataOptions: {HttpTokens: required}
+      Tags: [{Key: Name, Value: hybrid-dev-host}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          mkdir -p /srv/www && echo "Hello from Dev (10.10.1.10)" > /srv/www/index.html
+          for p in 80 8080; do
+            systemd-run --unit=web$p python3 -m http.server $p --directory /srv/www
+          done
+  # ---------- Staging ----------
+  StagingVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: hybrid-staging-vpc}]
+  StagingSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref StagingVpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: hybrid-staging-private}]
+  StagingRt:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref StagingVpc}
+  StagingSubnetRtAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {RouteTableId: !Ref StagingRt, SubnetId: !Ref StagingSubnet}
+  StagingAttach:
+    Type: AWS::EC2::TransitGatewayVpcAttachment
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      VpcId: !Ref StagingVpc
+      SubnetIds: [!Ref StagingSubnet]
+      Tags: [{Key: Name, Value: hybrid-staging-attach}]
+  StagingToCloud:
+    Type: AWS::EC2::Route
+    DependsOn: StagingAttach
+    Properties: {RouteTableId: !Ref StagingRt, DestinationCidrBlock: 10.0.0.0/8, TransitGatewayId: !Ref Tgw}
+  StagingToOnPrem:
+    Type: AWS::EC2::Route
+    DependsOn: StagingAttach
+    Properties: {RouteTableId: !Ref StagingRt, DestinationCidrBlock: 192.168.0.0/16, TransitGatewayId: !Ref Tgw}
+  AssocStaging:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties: {TransitGatewayAttachmentId: !Ref StagingAttach, TransitGatewayRouteTableId: !Ref RtNonProd}
+  PropStagingToNonProd:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties: {TransitGatewayAttachmentId: !Ref StagingAttach, TransitGatewayRouteTableId: !Ref RtNonProd}
+  PropStagingToOnPrem:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties: {TransitGatewayAttachmentId: !Ref StagingAttach, TransitGatewayRouteTableId: !Ref RtOnPrem}
+  PropStagingToHub:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties: {TransitGatewayAttachmentId: !Ref StagingAttach, TransitGatewayRouteTableId: !Ref RtHub}
+  StagingSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Test host - ping, SSH and web from private ranges only
+      VpcId: !Ref StagingVpc
+      SecurityGroupIngress:
+        - {IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: 10.0.0.0/8}
+        - {IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: 10.0.0.0/8}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 10.0.0.0/8}
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: 10.0.0.0/8}
+        - {IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: 192.168.0.0/16}
+        - {IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: 192.168.0.0/16}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 192.168.0.0/16}
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: 192.168.0.0/16}
+  StagingHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref Ami
+      InstanceType: t3.micro
+      SubnetId: !Ref StagingSubnet
+      PrivateIpAddress: 10.20.1.10
+      SecurityGroupIds: [!Ref StagingSg]
+      MetadataOptions: {HttpTokens: required}
+      Tags: [{Key: Name, Value: hybrid-staging-host}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          mkdir -p /srv/www && echo "Hello from Staging (10.20.1.10)" > /srv/www/index.html
+          for p in 80 8080; do
+            systemd-run --unit=web$p python3 -m http.server $p --directory /srv/www
+          done
+  # ---------- Prod ----------
+  ProdVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.30.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: hybrid-prod-vpc}]
+  ProdSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ProdVpc
+      CidrBlock: 10.30.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: hybrid-prod-private}]
+  ProdRt:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref ProdVpc}
+  ProdSubnetRtAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {RouteTableId: !Ref ProdRt, SubnetId: !Ref ProdSubnet}
+  ProdAttach:
+    Type: AWS::EC2::TransitGatewayVpcAttachment
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      VpcId: !Ref ProdVpc
+      SubnetIds: [!Ref ProdSubnet]
+      Tags: [{Key: Name, Value: hybrid-prod-attach}]
+  ProdToCloud:
+    Type: AWS::EC2::Route
+    DependsOn: ProdAttach
+    Properties: {RouteTableId: !Ref ProdRt, DestinationCidrBlock: 10.0.0.0/8, TransitGatewayId: !Ref Tgw}
+  ProdToOnPrem:
+    Type: AWS::EC2::Route
+    DependsOn: ProdAttach
+    Properties: {RouteTableId: !Ref ProdRt, DestinationCidrBlock: 192.168.0.0/16, TransitGatewayId: !Ref Tgw}
+  AssocProd:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties: {TransitGatewayAttachmentId: !Ref ProdAttach, TransitGatewayRouteTableId: !Ref RtProd}
+  PropProdToProd:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties: {TransitGatewayAttachmentId: !Ref ProdAttach, TransitGatewayRouteTableId: !Ref RtProd}
+  PropProdToOnPrem:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties: {TransitGatewayAttachmentId: !Ref ProdAttach, TransitGatewayRouteTableId: !Ref RtOnPrem}
+  PropProdToHub:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties: {TransitGatewayAttachmentId: !Ref ProdAttach, TransitGatewayRouteTableId: !Ref RtHub}
+  ProdSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Test host - ping, SSH and web from private ranges only
+      VpcId: !Ref ProdVpc
+      SecurityGroupIngress:
+        - {IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: 10.0.0.0/8}
+        - {IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: 10.0.0.0/8}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 10.0.0.0/8}
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: 10.0.0.0/8}
+        - {IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: 192.168.0.0/16}
+        - {IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: 192.168.0.0/16}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 192.168.0.0/16}
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: 192.168.0.0/16}
+  ProdHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref Ami
+      InstanceType: t3.micro
+      SubnetId: !Ref ProdSubnet
+      PrivateIpAddress: 10.30.1.10
+      SecurityGroupIds: [!Ref ProdSg]
+      MetadataOptions: {HttpTokens: required}
+      Tags: [{Key: Name, Value: hybrid-prod-host}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          mkdir -p /srv/www && echo "Hello from Prod (10.30.1.10)" > /srv/www/index.html
+          for p in 80 8080; do
+            systemd-run --unit=web$p python3 -m http.server $p --directory /srv/www
+          done
+  # ---------- Segment isolation (explicit blackholes) ----------
+  BhProdFromNonProd:
+    Type: AWS::EC2::TransitGatewayRoute
+    Properties: {TransitGatewayRouteTableId: !Ref RtNonProd, DestinationCidrBlock: 10.30.0.0/16, Blackhole: true}
+  BhDevFromProd:
+    Type: AWS::EC2::TransitGatewayRoute
+    Properties: {TransitGatewayRouteTableId: !Ref RtProd, DestinationCidrBlock: 10.10.0.0/16, Blackhole: true}
+  BhStagingFromProd:
+    Type: AWS::EC2::TransitGatewayRoute
+    Properties: {TransitGatewayRouteTableId: !Ref RtProd, DestinationCidrBlock: 10.20.0.0/16, Blackhole: true}
+  # ---------- Hub VPC (DNS endpoints + inspection) ----------
+  HubVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.100.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: hybrid-hub-vpc}]
+  HubTgwSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref HubVpc
+      CidrBlock: 10.100.0.0/28
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: hybrid-hub-tgw}]
+  HubFwSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref HubVpc
+      CidrBlock: 10.100.1.0/28
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: hybrid-hub-fw}]
+  HubDnsASubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref HubVpc
+      CidrBlock: 10.100.2.0/28
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: hybrid-hub-dnsa}]
+  HubDnsBSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref HubVpc
+      CidrBlock: 10.100.3.0/28
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: hybrid-hub-dnsb}]
+  HubTgwRt:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref HubVpc}
+  HubTgwSubnetRtAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {RouteTableId: !Ref HubTgwRt, SubnetId: !Ref HubTgwSubnet}
+  HubRt:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref HubVpc}
+  HubFwSubnetRtAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {RouteTableId: !Ref HubRt, SubnetId: !Ref HubFwSubnet}
+  HubDnsASubnetRtAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {RouteTableId: !Ref HubRt, SubnetId: !Ref HubDnsASubnet}
+  HubDnsBSubnetRtAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {RouteTableId: !Ref HubRt, SubnetId: !Ref HubDnsBSubnet}
+  HubAttach:
+    Type: AWS::EC2::TransitGatewayVpcAttachment
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      VpcId: !Ref HubVpc
+      SubnetIds: [!Ref HubTgwSubnet]
+      Options: {ApplianceModeSupport: enable}
+      Tags: [{Key: Name, Value: hybrid-hub-attach}]
+  HubToCloud:
+    Type: AWS::EC2::Route
+    DependsOn: HubAttach
+    Properties: {RouteTableId: !Ref HubRt, DestinationCidrBlock: 10.0.0.0/8, TransitGatewayId: !Ref Tgw}
+  HubToOnPrem:
+    Type: AWS::EC2::Route
+    DependsOn: HubAttach
+    Properties: {RouteTableId: !Ref HubRt, DestinationCidrBlock: 192.168.0.0/16, TransitGatewayId: !Ref Tgw}
+  AssocHub:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties: {TransitGatewayAttachmentId: !Ref HubAttach, TransitGatewayRouteTableId: !Ref RtHub}
+  PropHubToNonProd:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties: {TransitGatewayAttachmentId: !Ref HubAttach, TransitGatewayRouteTableId: !Ref RtNonProd}
+  PropHubToProd:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties: {TransitGatewayAttachmentId: !Ref HubAttach, TransitGatewayRouteTableId: !Ref RtProd}
+  PropHubToOnPrem:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties: {TransitGatewayAttachmentId: !Ref HubAttach, TransitGatewayRouteTableId: !Ref RtOnPrem}
+  # ---------- VPN (its TGW association/propagation is done in deploy.sh) ----------
+  Cgw:
+    Type: AWS::EC2::CustomerGateway
+    Properties:
+      Type: ipsec.1
+      BgpAsn: 65000
+      IpAddress: !Ref OnPremPublicIp
+      Tags: [{Key: Name, Value: hybrid-cgw}]
+  Vpn:
+    Type: AWS::EC2::VPNConnection
+    Properties:
+      Type: ipsec.1
+      CustomerGatewayId: !Ref Cgw
+      TransitGatewayId: !Ref Tgw
+      StaticRoutesOnly: false
+      Tags: [{Key: Name, Value: hybrid-vpn}]
+  # ---------- Private SSH into Dev without a bastion ----------
+  DevEice:
+    Type: AWS::EC2::InstanceConnectEndpoint
+    Properties:
+      SubnetId: !Ref DevSubnet
+      SecurityGroupIds: [!GetAtt DevVpc.DefaultSecurityGroup]
+Outputs:
+  TgwId: {Value: !Ref Tgw, Export: {Name: hybrid-TgwId}}
+  VpnId: {Value: !Ref Vpn, Export: {Name: hybrid-VpnId}}
+  DevHostId: {Value: !Ref DevHost, Export: {Name: hybrid-DevHostId}}
+  RtNonProd: {Value: !Ref RtNonProd, Export: {Name: hybrid-RtNonProd}}
+  RtProd: {Value: !Ref RtProd, Export: {Name: hybrid-RtProd}}
+  RtOnPrem: {Value: !Ref RtOnPrem, Export: {Name: hybrid-RtOnPrem}}
+  RtHub: {Value: !Ref RtHub, Export: {Name: hybrid-RtHub}}
+  HubAttach: {Value: !Ref HubAttach, Export: {Name: hybrid-HubAttach}}
+  HubVpc: {Value: !Ref HubVpc, Export: {Name: hybrid-HubVpc}}
+  HubFwSubnet: {Value: !Ref HubFwSubnet, Export: {Name: hybrid-HubFwSubnet}}
+  HubTgwRt: {Value: !Ref HubTgwRt, Export: {Name: hybrid-HubTgwRt}}
+  HubDnsASubnet: {Value: !Ref HubDnsASubnet, Export: {Name: hybrid-HubDnsASubnet}}
+  HubDnsBSubnet: {Value: !Ref HubDnsBSubnet, Export: {Name: hybrid-HubDnsBSubnet}}
+  DevVpc: {Value: !Ref DevVpc, Export: {Name: hybrid-DevVpc}}
+  StagingVpc: {Value: !Ref StagingVpc, Export: {Name: hybrid-StagingVpc}}
+  ProdVpc: {Value: !Ref ProdVpc, Export: {Name: hybrid-ProdVpc}}

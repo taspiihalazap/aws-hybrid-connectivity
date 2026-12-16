@@ -1,0 +1,79 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Centralised inspection - all on-prem <-> spoke traffic is sent through AWS Network Firewall
+Resources:
+  Rules:
+    Type: AWS::NetworkFirewall::RuleGroup
+    Properties:
+      RuleGroupName: hybrid-block-8080
+      Type: STATEFUL
+      Capacity: 10
+      RuleGroup:
+        RulesSource:
+          RulesString: 'drop tcp 192.168.0.0/16 any -> 10.0.0.0/8 8080 (msg:"On-prem to 8080 blocked"; sid:1000001; rev:1;)'
+  Policy:
+    Type: AWS::NetworkFirewall::FirewallPolicy
+    Properties:
+      FirewallPolicyName: hybrid-policy
+      FirewallPolicy:
+        StatelessDefaultActions: ['aws:forward_to_sfe']
+        StatelessFragmentDefaultActions: ['aws:forward_to_sfe']
+        StatefulRuleGroupReferences: [{ResourceArn: !Ref Rules}]
+  Firewall:
+    Type: AWS::NetworkFirewall::Firewall
+    Properties:
+      FirewallName: hybrid-firewall
+      FirewallPolicyArn: !Ref Policy
+      VpcId: !ImportValue hybrid-HubVpc
+      SubnetMappings: [{SubnetId: !ImportValue hybrid-HubFwSubnet}]
+  AlertLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /hybrid/firewall/alerts, RetentionInDays: 1}
+  Logging:
+    Type: AWS::NetworkFirewall::LoggingConfiguration
+    Properties:
+      FirewallArn: !Ref Firewall
+      LoggingConfiguration:
+        LogDestinationConfigs:
+          - {LogType: ALERT, LogDestinationType: CloudWatchLogs, LogDestination: {logGroup: !Ref AlertLogs}}
+  ToFirewall:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !ImportValue hybrid-HubTgwRt
+      DestinationCidrBlock: 0.0.0.0/0
+      VpcEndpointId: !Select [1, !Split [':', !Select [0, !GetAtt Firewall.EndpointIds]]]
+  # Static routes win over the propagated (BGP/VPC) routes for the same prefix
+  NonProdToOnPrem:
+    Type: AWS::EC2::TransitGatewayRoute
+    DependsOn: ToFirewall
+    Properties:
+      TransitGatewayRouteTableId: !ImportValue hybrid-RtNonProd
+      DestinationCidrBlock: 192.168.0.0/16
+      TransitGatewayAttachmentId: !ImportValue hybrid-HubAttach
+  ProdToOnPrem:
+    Type: AWS::EC2::TransitGatewayRoute
+    DependsOn: ToFirewall
+    Properties:
+      TransitGatewayRouteTableId: !ImportValue hybrid-RtProd
+      DestinationCidrBlock: 192.168.0.0/16
+      TransitGatewayAttachmentId: !ImportValue hybrid-HubAttach
+  OnPremToDev:
+    Type: AWS::EC2::TransitGatewayRoute
+    DependsOn: ToFirewall
+    Properties:
+      TransitGatewayRouteTableId: !ImportValue hybrid-RtOnPrem
+      DestinationCidrBlock: 10.10.0.0/16
+      TransitGatewayAttachmentId: !ImportValue hybrid-HubAttach
+  OnPremToStaging:
+    Type: AWS::EC2::TransitGatewayRoute
+    DependsOn: ToFirewall
+    Properties:
+      TransitGatewayRouteTableId: !ImportValue hybrid-RtOnPrem
+      DestinationCidrBlock: 10.20.0.0/16
+      TransitGatewayAttachmentId: !ImportValue hybrid-HubAttach
+  OnPremToProd:
+    Type: AWS::EC2::TransitGatewayRoute
+    DependsOn: ToFirewall
+    Properties:
+      TransitGatewayRouteTableId: !ImportValue hybrid-RtOnPrem
+      DestinationCidrBlock: 10.30.0.0/16
+      TransitGatewayAttachmentId: !ImportValue hybrid-HubAttach
